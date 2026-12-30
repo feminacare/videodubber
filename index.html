@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video dubber</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef2f3;--panel:#fff;--ink:#122a31;--mute:#56707a;--line:#cfdcdf;--accent:#0b6e75;--on:#fff}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1c20;--panel:#172a30;--ink:#e6f1f2;--mute:#9bb5bb;--line:#2d474e;--accent:#5cc6c4;--on:#08262a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,"Noto Sans Sinhala","Noto Sans Tamil",sans-serif}
+main{max-width:720px;margin:auto;padding:24px 16px}
+h1{font-size:1.9rem;margin:0 0 4px}
+p{color:var(--mute);margin:4px 0 16px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:14px}
+h2{font-size:1.05rem;margin:0 0 10px}
+label{display:block;margin:10px 0 4px;font-weight:600}
+input,select,textarea{width:100%;font:inherit;padding:9px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)}
+input[type=checkbox]{width:auto;margin-right:8px}
+button,a.btn{display:inline-block;font:inherit;font-weight:600;margin:12px 8px 0 0;padding:10px 16px;border:0;border-radius:6px;background:var(--accent);color:var(--on);cursor:pointer;text-decoration:none}
+button:disabled{opacity:.45;cursor:default}
+video,canvas{width:100%;margin-top:10px;border-radius:8px;background:#000}
+.seg{border-left:4px solid var(--accent);padding-left:10px;margin-top:12px}
+.seg small{color:var(--mute)}
+#status{position:sticky;bottom:0;background:var(--ink);color:var(--bg);padding:10px 14px;border-radius:8px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Video dubber</h1>
+<p>Add a video, choose a language, check the translation, then download the dubbed video.</p>
+
+<section>
+<h2>1. Set up</h2>
+<label for="key">Gemini API key (from aistudio.google.com)</label>
+<input id="key" type="password" autocomplete="off" placeholder="Paste your key">
+<label for="file">Video (up to 7 minutes)</label>
+<input id="file" type="file" accept="video/*">
+<video id="video" controls playsinline hidden></video>
+<label for="lang">Translate to</label>
+<select id="lang"><option>Sinhala</option><option>Tamil</option><option>English</option><option>German</option><option>Hindi</option><option>Arabic</option><option>French</option><option>Spanish</option><option>Japanese</option><option>Chinese (Mandarin)</option></select>
+<label for="voice">Voice</label>
+<select id="voice"><option value="Kore">Kore (female)</option><option value="Aoede">Aoede (female)</option><option value="Puck">Puck (male)</option><option value="Charon">Charon (male)</option></select>
+<button id="translate">Translate speech</button>
+</section>
+
+<section id="review" hidden>
+<h2>2. Check the translation</h2>
+<p>Correct any wrong terms before making the voice. Shorter lines fit the timing better.</p>
+<div id="segs"></div>
+<button id="dub">Make dubbed voice</button>
+<button id="srt">Download subtitles (.srt)</button>
+</section>
+
+<section id="export" hidden>
+<h2>3. Make the video</h2>
+<label><input type="checkbox" id="bg">Keep the original sound faintly in the background</label>
+<button id="render">Create dubbed video</button>
+<p>This takes as long as the video itself. Keep this tab open and visible.</p>
+<canvas id="canvas" hidden></canvas>
+<div id="links"></div>
+</section>
+
+<div id="status" role="status" aria-live="polite">Ready.</div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const TEXT_MODEL = 'gemini-3.8-flash';
+const TTS_MODEL = 'gemini-3.8-flash-tts';
+let file, original, segments = [], dubbed;
+const say = t => $('status').textContent = t;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+async function gemini(model, body) {
+  for (let tries = 0; ; tries++) {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'x-goog-api-key': $('key').value.trim()},
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (res.ok) return data.candidates?.[0]?.content?.parts || [];
+    if ((res.status === 429 || res.status >= 500) && tries < 5) {
+      say('The service is busy or at its rate limit. Retrying in 30 seconds…');
+      await sleep(30000);
+      continue;
+    }
+    throw new Error(data.error?.message || 'Request failed (' + res.status + ')');
+  }
+}
+
+function wav(samples, rate) {
+  const v = new DataView(new ArrayBuffer(44 + samples.length * 2));
+  const str = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0,'RIFF'); v.setUint32(4, 36 + samples.length * 2, true); str(8,'WAVEfmt ');
+  v.setUint32(16,16,true); v.setUint16(20,1,true); v.setUint16(22,1,true);
+  v.setUint32(24,rate,true); v.setUint32(28,rate*2,true); v.setUint16(32,2,true); v.setUint16(34,16,true);
+  str(36,'data'); v.setUint32(40, samples.length * 2, true);
+  samples.forEach((s, i) => v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, s)) * 32767, true));
+  return new Blob([v], {type: 'audio/wav'});
+}
+
+const base64 = blob => new Promise(r => {
+  const f = new FileReader();
+  f.onload = () => r(f.result.split(',')[1]);
+  f.readAsDataURL(blob);
+});
+
+$('file').onchange = () => {
+  file = $('file').files[0];
+  if (!file) return;
+  $('video').src = URL.createObjectURL(file);
+  $('video').hidden = false;
+  original = dubbed = null;
+  $('review').hidden = $('export').hidden = true;
+  say('Video added.');
+};
+
+async function run(button, task) {
+  button.disabled = true;
+  try { await task(); }
+  catch (e) { say('Could not finish: ' + e.message); }
+  button.disabled = false;
+}
+
+$('translate').onclick = e => run(e.target, async () => {
+  if (!$('key').value.trim() || !file) throw new Error('Add your API key and a video first.');
+  say('Reading the audio…');
+  const ctx = new AudioContext();
+  try { original = await ctx.decodeAudioData(await file.arrayBuffer()); }
+  catch { throw new Error('This browser cannot read the audio. Use an MP4 (H.264/AAC) file in Chrome.'); }
+  finally { ctx.close(); }
+  if (original.duration > 420) throw new Error('The video is longer than 7 minutes. Trim or split it.');
+
+  const off = new OfflineAudioContext(1, Math.ceil(original.duration * 16000), 16000);
+  const src = off.createBufferSource();
+  src.buffer = original; src.connect(off.destination); src.start();
+  const small = await off.startRendering();
+
+  say('Transcribing and translating…');
+  const parts = await gemini(TEXT_MODEL, {
+    contents: [{parts: [
+      {inlineData: {mimeType: 'audio/wav', data: await base64(wav(small.getChannelData(0), 16000))}},
+      {text: `Translate all speech in this audio into ${$('lang').value}. Split it into segments of whole sentences, about 10 to 25 seconds each. Keep medical terms, drug names, doses and numbers exact. Keep each translation short enough to be spoken in the same time. Return only a JSON array of {"start": seconds, "end": seconds, "text": translation}. Do not add anything that was not said.`}
+    ]}],
+    generationConfig: {responseMimeType: 'application/json'}
+  });
+  segments = JSON.parse(parts.map(p => p.text || '').join(''));
+  if (!segments.length) throw new Error('No speech was found.');
+
+  $('segs').replaceChildren(...segments.map(s => {
+    const d = document.createElement('div');
+    d.className = 'seg';
+    d.innerHTML = `<small>${(+s.start).toFixed(1)} s to ${(+s.end).toFixed(1)} s</small><textarea rows="3"></textarea>`;
+    const t = d.querySelector('textarea');
+    t.value = s.text;
+    t.oninput = () => { s.text = t.value; dubbed = null; $('export').hidden = true; };
+    return d;
+  }));
+  $('review').hidden = false;
+  $('export').hidden = true;
+  say('Translation ready. Check it below.');
+});
+
+async function speak(text) {
+  const parts = await gemini(TTS_MODEL, {
+    contents: [{parts: [{text}]}],
+    generationConfig: {
+      responseModalities: ['AUDIO'],
+      speechConfig: {voiceConfig: {prebuiltVoiceConfig: {voiceName: $('voice').value}}}
+    }
+  });
+  const audio = parts.find(p => p.inlineData)?.inlineData;
+  if (!audio) throw new Error('No voice was returned for a segment. Edit the text and try again.');
+  const bytes = Uint8Array.from(atob(audio.data), c => c.charCodeAt(0));
+  const ctx = new OfflineAudioContext(1, 1, 24000);
+  if (String.fromCharCode(...bytes.slice(0, 4)) === 'RIFF') return ctx.decodeAudioData(bytes.buffer);
+  // Raw 16-bit PCM
+  const rate = +(/rate=(\d+)/.exec(audio.mimeType)?.[1] || 24000);
+  const pcm = new Int16Array(bytes.buffer, 0, bytes.length >> 1);
+  const buf = ctx.createBuffer(1, pcm.length, rate);
+  buf.getChannelData(0).set(Float32Array.from(pcm, x => x / 32768));
+  return buf;
+}
+
+$('dub').onclick = e => run(e.target, async () => {
+  const clips = [];
+  for (let i = 0; i < segments.length; i++) {
+    say(`Making voice ${i + 1} of ${segments.length}…`);
+    clips.push(await speak(segments[i].text));
+  }
+  const length = original.duration;
+  const off = new OfflineAudioContext(1, Math.ceil(length * 24000), 24000);
+  let free = 0, clipped = false;
+  clips.forEach((clip, i) => {
+    const at = Math.max(+segments[i].start, free);
+    const until = i + 1 < segments.length ? +segments[i + 1].start : length;
+    const rate = Math.min(1.35, Math.max(1, clip.duration / Math.max(0.5, until - at)));
+    const n = off.createBufferSource();
+    n.buffer = clip; n.playbackRate.value = rate; n.connect(off.destination); n.start(at);
+    free = at + clip.duration / rate;
+    if (free > length + 0.3) clipped = true;
+  });
+  dubbed = await off.startRendering();
+  $('links').replaceChildren(link(wav(dubbed.getChannelData(0), 24000), 'dubbed-audio.wav', 'Download audio'));
+  $('export').hidden = false;
+  say(clipped ? 'Voice ready, but the end is cut off. Shorten the last lines and make the voice again.' : 'Voice ready.');
+});
+
+function link(blob, name, label) {
+  const a = document.createElement('a');
+  a.className = 'btn';
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  a.textContent = label;
+  return a;
+}
+
+$('srt').onclick = () => {
+  const t = s => new Date(Math.round(s * 1000)).toISOString().slice(11, 23).replace('.', ',');
+  const body = segments.map((s, i) => `${i + 1}\n${t(s.start)} --> ${t(s.end)}\n${s.text}\n`).join('\n');
+  link(new Blob([body], {type: 'text/plain'}), 'subtitles.srt', '').click();
+};
+
+$('render').onclick = e => run(e.target, async () => {
+  if (!dubbed) throw new Error('Make the dubbed voice first.');
+  const type = ['video/mp4;codecs=avc1,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm']
+    .find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t));
+  if (!type) throw new Error('This browser cannot record video. Use Chrome or Edge.');
+
+  const ctx = new AudioContext();
+  await ctx.resume();
+  const v = document.createElement('video');
+  v.src = $('video').src; v.muted = true; v.playsInline = true;
+  await new Promise((ok, no) => { v.onloadeddata = ok; v.onerror = () => no(new Error('Cannot play this video.')); });
+  const c = $('canvas');
+  c.width = v.videoWidth; c.height = v.videoHeight; c.hidden = false;
+  const g = c.getContext('2d');
+  g.drawImage(v, 0, 0);
+
+  const out = ctx.createMediaStreamDestination();
+  const source = (buffer, volume) => {
+    const s = ctx.createBufferSource(), gain = ctx.createGain();
+    s.buffer = buffer; gain.gain.value = volume;
+    s.connect(gain).connect(out);
+    return s;
+  };
+  const sources = [source(dubbed, 1)];
+  if ($('bg').checked) sources.push(source(original, 0.12));
+
+  const stream = new MediaStream([...c.captureStream(30).getVideoTracks(), ...out.stream.getAudioTracks()]);
+  const rec = new MediaRecorder(stream, {mimeType: type, videoBitsPerSecond: 5e6});
+  const chunks = [];
+  rec.ondataavailable = x => chunks.push(x.data);
+  const stopped = new Promise(r => rec.onstop = r);
+
+  await v.play();
+  rec.start(1000);
+  sources.forEach(s => s.start());
+  (function draw() {
+    g.drawImage(v, 0, 0);
+    say(`Recording ${Math.round(v.currentTime / v.duration * 100)}%`);
+    if (!v.ended) requestAnimationFrame(draw);
+  })();
+  await new Promise(r => v.onended = r);
+  rec.stop();
+  await stopped;
+  ctx.close();
+
+  const ext = type.startsWith('video/mp4') ? 'mp4' : 'webm';
+  $('links').append(link(new Blob(chunks, {type}), 'dubbed-video.' + ext, 'Download video'));
+  say('Done. Your video is ready to download.');
+});
+</script>
+</body>
+</html>
